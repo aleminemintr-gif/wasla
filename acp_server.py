@@ -39,7 +39,7 @@ from urllib.parse import urlparse
 
 PROTO = "2026-07-28"
 SERVER_NAME = "acp-gateway"
-SERVER_VERSION = "0.1.0"
+SERVER_VERSION = "1.1.0"
 
 ROOT = os.environ.get("ACP_ROOT", "/data/acp")
 CFG_DIR = os.path.join(ROOT, "config")
@@ -86,6 +86,15 @@ def load_issuers():
 
 CONFIG = load_config()
 ISSUERS = load_issuers()
+
+# WASLA/1.1: when sealing is on, the gateway carries opaque envelopes and holds
+# only the agent's PUBLIC key. It can check an envelope's shape; it can never
+# open one, because the private key lives on the agent side and never arrives here.
+SEAL = CONFIG.get("seal") or {}
+SEAL_ENABLED = bool(SEAL.get("enabled"))
+SEAL_KID = str(SEAL.get("kid") or "")
+SEAL_PUBLIC = str(SEAL.get("public_key") or "")
+SEAL_ALG = "X25519-HKDF-SHA256-AES256GCM"
 
 
 # --------------------------------------------------------------------------
@@ -159,6 +168,20 @@ def check_capability(claims: dict, scope: str, required_tool: str | None = None)
             raise AuthError(403, "insufficient_scope", f"this call needs tool {required_tool}", required_tool)
 
 
+def token_fingerprint(token: str) -> str:
+    """بصمة الرمز. الرمز نفسه لا يُخزَّن ولا يُسجَّل، بصمته وحدها."""
+    return "th_" + hashlib.sha256(token.encode()).hexdigest()[:16]
+
+
+def note_token_hash(token: str) -> str:
+    th = token_fingerprint(token)
+    with _lock, db() as conn:
+        conn.execute("INSERT INTO token_hashes(th, first_ts, last_ts) VALUES(?,?,?) "
+                     "ON CONFLICT(th) DO UPDATE SET last_ts=excluded.last_ts",
+                     (th, int(time.time()), int(time.time())))
+    return th
+
+
 def spend_call(claims: dict) -> None:
     """A capability is good for `calls` invocations; the gateway counts them."""
     jti = claims.get("jti")
@@ -205,6 +228,8 @@ def init_db():
             CREATE TABLE IF NOT EXISTS audit(
               id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, principal TEXT,
               jti TEXT, action TEXT, decision TEXT, detail TEXT);
+            CREATE TABLE IF NOT EXISTS token_hashes(
+              th TEXT PRIMARY KEY, first_ts INTEGER, last_ts INTEGER);
             """
         )
 
@@ -832,6 +857,7 @@ def handle_chat_completions(body, token, idem_key=None):
         raise AuthError(401, "invalid_token", "a capability token is required", "agent.task")
     check_capability(claims, "agent.task")
     spend_call(claims)
+    note_token_hash(token)
 
     lk = _late_key(_session_key(body.get("messages") or []),
                    next((str(m.get("content")) for m in reversed(body.get("messages") or [])
@@ -953,6 +979,51 @@ def handle_chat_completions(body, token, idem_key=None):
     return pair
 
 
+def sealed_chat_response(body, token):
+    """دور مختوم: يُحجز كما هو، ويُعاد جوابه مختوماً. لا نصّ صريح في أي اتجاه."""
+    claims = verify_token(token) if token else None
+    if claims is None:
+        raise AuthError(401, "invalid_token", "a capability token is required", "agent.task")
+    check_capability(claims, "agent.task")
+    spend_call(claims)
+    th = note_token_hash(token)
+
+    envelope = body.get("wasla_sealed")
+    problem = _envelope_problem(envelope)
+    if problem:
+        audit(claims.get("sub"), claims.get("jti"), "chat.sealed", problem, f"th={th}")
+        raise AuthError(400, problem,
+                        'this gateway accepts sealed turns only: send {"wasla_sealed": {...}}', "agent.task")
+
+    meta = body.get("wasla_meta") or {}
+    fingerprint = _envelope_fingerprint(envelope)
+    size = len(str(envelope.get("ct") or ""))
+    job = bridge_enqueue_sealed(envelope, meta, claims.get("jti"), fingerprint, size)
+    t0 = time.time()
+    wait_s = float(os.environ.get("ACP_BRIDGE_WAIT", CONFIG.get("bridge_wait_seconds", 25)))
+    answered, _ = bridge_wait(job, wait_s)
+    waited = round(time.time() - t0, 2)
+    reply = job.get("sealed_reply")
+    if not answered or not isinstance(reply, dict):
+        audit(claims.get("sub"), claims.get("jti"), "chat.sealed", "no_answer",
+              f"fp={fingerprint} bytes={size} {waited}s")
+        raise AuthError(504, "no_agent_answer",
+                        "no sealed answer arrived in time; the gateway cannot answer a sealed turn itself",
+                        "agent.task")
+    reply_bytes = len(str(reply.get("ct") or ""))
+    audit(claims.get("sub"), claims.get("jti"), "chat.sealed", "answered",
+          f"fp={fingerprint} bytes={size} reply_bytes={reply_bytes} {waited}s")
+    return 200, {
+        "id": "chatcmpl-" + uuid.uuid4().hex[:24], "object": "chat.completion",
+        "created": int(time.time()), "model": "acp-sealed",
+        "finish_reason": job.get("finish") or "stop",
+        "wasla_sealed": reply,
+        "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+        "acp": {"sealed": True, "waited": waited, "bytes": size, "reply_bytes": reply_bytes,
+                "fingerprint": fingerprint},
+    }
+
+
 # --------------------------------------------------------------------------
 # The door Instinct walks through
 # A chat-completions request is parked here as a job. Instinct polls
@@ -992,11 +1063,52 @@ def bridge_enqueue(task, messages, session_id, jti, tools=None):
     return job
 
 
+def _envelope_problem(envelope, expect_kid="agent"):
+    """يفحص الشكل فقط. الجسر لا يستطيع فتح الظرف، وهذا مقصود.
+
+    ظرف الدور يجب أن يكون لعنوان مفتاح العقل. ظرف الجواب مختوم إلى مفتاح العميل
+    المؤقت، فلا يُشترط فيه kid العقل.
+    """
+    if not isinstance(envelope, dict):
+        return "envelope_required"
+    if int(envelope.get("v") or 0) != 1:
+        return "unsupported_envelope_version"
+    if envelope.get("alg") != SEAL_ALG:
+        return "unsupported_envelope_algorithm"
+    if expect_kid == "agent" and SEAL_KID and str(envelope.get("kid") or "") != SEAL_KID:
+        return "wrong_recipient_key"
+    for field in ("epk", "nonce", "ct"):
+        if not isinstance(envelope.get(field), str) or not envelope.get(field):
+            return "incomplete_envelope"
+    return ""
+
+
+def _envelope_fingerprint(envelope) -> str:
+    return "env_" + hashlib.sha256(
+        json.dumps(envelope, sort_keys=True).encode()).hexdigest()[:16]
+
+
+def bridge_enqueue_sealed(envelope, meta, jti, fingerprint, size):
+    with _jobs_lock:
+        _job_seq[0] += 1
+        jid = "job_" + uuid.uuid4().hex[:12]
+        job = {"id": jid, "n": _job_seq[0], "sealed": True, "envelope": envelope,
+               "meta": meta or {}, "jti": jti, "created": time.time(),
+               "event": threading.Event(), "answer": None, "sealed_reply": None,
+               "answered_by": None, "finish": None,
+               "fingerprint": fingerprint, "bytes": size}
+        _jobs[jid] = job
+        _bridge_stats["asked"] += 1
+    audit(None, jti, "bridge:enqueue", "sealed", f"job={jid} fp={fingerprint} bytes={size}")
+    return job
+
+
 def bridge_wait(job, seconds):
     job["event"].wait(timeout=seconds)
     with _jobs_lock:
-        answered = job["answer"] is not None or job["tool_reply"] is not None
-        answer = job["answer"] if job["answer"] is not None else ""
+        answered = (job.get("answer") is not None or job.get("tool_reply") is not None
+                    or job.get("sealed_reply") is not None)
+        answer = job.get("answer") if job.get("answer") is not None else ""
         if not answered:
             _bridge_stats["timed_out"] += 1
         _recent[job["id"]] = job
@@ -1080,6 +1192,14 @@ class Handler(BaseHTTPRequestHandler):
             return  # the pulse is polled every few seconds: it must cost no log line
         sys.stderr.write("%s - %s\n" % (self.address_string(), line))
 
+    def _tls_ok(self):
+        """TLS فقط. الاستثناء الوحيد: loopback، لفحص صحة الحاوية."""
+        if not PUBLIC_BASE.startswith("https://"):
+            return True
+        if self.client_address[0] in ("127.0.0.1", "::1"):
+            return True
+        return (self.headers.get("X-Forwarded-Proto") or "").lower() == "https"
+
     def _send(self, status, obj, extra_headers=None, ctype="application/json"):
         raw = json.dumps(obj, ensure_ascii=False).encode()
         self.send_response(status)
@@ -1116,6 +1236,9 @@ class Handler(BaseHTTPRequestHandler):
         self._send(204, {})
 
     def demo_ask(self):
+        if SEAL_ENABLED:
+            return self._send(403, {"error": "sealed_mode",
+                                    "detail": "the demo page sends plaintext, so it is off while sealing is on"})
         """The page never holds a token: the gateway mints a narrow capability
         for each request and enforces it like any other call."""
         ip = self.headers.get("X-Forwarded-For", self.client_address[0]).split(",")[0].strip()
@@ -1166,6 +1289,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = urlparse(self.path).path
+        if not self._tls_ok():
+            return self._send(400, {"error": "tls_required",
+                                    "detail": "this gateway answers TLS only; plaintext is refused"})
         if path == "/dist/acp-bridge.tar.gz":
             q = dict(pair.split("=", 1) for pair in (urlparse(self.path).query or "").split("&") if "=" in pair)
             if not _bridge_key_ok(self.headers, q):
@@ -1198,6 +1324,12 @@ class Handler(BaseHTTPRequestHandler):
                                     "brains": [{"name": n, "description": getattr(m, "DESCRIPTION", "")}
                                                for n, m in BRAINS.items()],
                                     "default_brain": CONFIG.get("default_brain", "stub")})
+        if path == "/keys":
+            # المفتاح العام وحده. لا شيء هنا يفتح ظرفاً.
+            if not SEAL_ENABLED:
+                return self._send(200, {"sealed": False, "keys": []})
+            return self._send(200, {"sealed": True, "v": 1, "alg": SEAL_ALG,
+                                    "keys": [{"kid": SEAL_KID, "public_key": SEAL_PUBLIC}]})
         if path == "/.well-known/agent-card.json":
             return self._send(200, AGENT_CARD)
         if path == "/.well-known/oauth-protected-resource":
@@ -1215,11 +1347,22 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(403, {"error": "forbidden"})
             now = time.time()
             with _jobs_lock:
-                items = [{"id": j["id"], "age_s": round(now - j["created"], 1), "task": j["task"],
-                          "session_id": j["session_id"], "messages": j["messages"],
-                          "conversation": j.get("conversation") or [],
-                          "tools": [((t or {}).get("function") or {}).get("name") for t in (j.get("tools") or [])]}
-                         for j in sorted(_jobs.values(), key=lambda x: x["created"])]
+                items = []
+                for j in sorted(_jobs.values(), key=lambda x: x["created"]):
+                    if j.get("sealed"):
+                        items.append({"id": j["id"], "age_s": round(now - j["created"], 1),
+                                      "sealed": True, "bytes": j.get("bytes"),
+                                      "fingerprint": j.get("fingerprint"),
+                                      "kid": (j.get("envelope") or {}).get("kid"),
+                                      "meta": j.get("meta") or {},
+                                      "envelope": j.get("envelope")})
+                    else:
+                        items.append({"id": j["id"], "age_s": round(now - j["created"], 1),
+                                      "task": j["task"], "session_id": j["session_id"],
+                                      "messages": j["messages"],
+                                      "conversation": j.get("conversation") or [],
+                                      "tools": [((t or {}).get("function") or {}).get("name")
+                                                for t in (j.get("tools") or [])]})
             return self._send(200, {"pending": items, "count": len(items)})
         if path == "/bridge/cancel":
             q = dict(pair.split("=", 1) for pair in (urlparse(self.path).query or "").split("&") if "=" in pair)
@@ -1252,7 +1395,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/":
             return self._send(200, {
                 "name": SERVER_NAME, "version": SERVER_VERSION,
-                "what": "ACP v0.1 - an agent behind an MCP tool surface",
+                "what": "WASLA/1.1 - an agent behind an MCP tool surface, sealed or plain",
                 "mcp_endpoint": RESOURCE,
                 "agent_card": PUBLIC_BASE + "/.well-known/agent-card.json",
                 "protected_resource_metadata": PUBLIC_BASE + "/.well-known/oauth-protected-resource",
@@ -1263,6 +1406,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urlparse(self.path).path
+        if not self._tls_ok():
+            return self._send(400, {"error": "tls_required",
+                                    "detail": "this gateway answers TLS only; plaintext is refused"})
         if path == "/bridge/cancel":
             length = int(self.headers.get("Content-Length") or 0)
             try:
@@ -1283,6 +1429,23 @@ class Handler(BaseHTTPRequestHandler):
             if not _bridge_key_ok(self.headers, q):
                 return self._send(403, {"error": "forbidden"})
             jid = str(payload.get("job_id") or "")
+            sealed_reply = payload.get("sealed")
+            if isinstance(sealed_reply, dict):
+                problem = _envelope_problem(sealed_reply, expect_kid="reply")
+                if problem:
+                    return self._send(400, {"error": problem})
+                with _jobs_lock:
+                    job = _jobs.get(jid) or _recent.get(jid)
+                    if job is None:
+                        return self._send(404, {"error": "no_such_job"})
+                    job["sealed_reply"] = sealed_reply
+                    job["answer"] = "[sealed]"
+                    job["finish"] = str(payload.get("finish_reason") or "stop")
+                    job["answered_by"] = payload.get("by") or "agent"
+                job["event"].set()
+                audit(None, job["jti"], "bridge:deliver", "sealed",
+                      f"job={jid} bytes={len(str(sealed_reply.get('ct') or ''))}")
+                return self._send(200, {"ok": True, "job_id": jid, "delivered": True, "sealed": True})
             text = str(payload.get("text") or "")
             msg = payload.get("message") or None
             finish = payload.get("finish_reason") or ("tool_calls" if (msg or {}).get("tool_calls") else "stop")
@@ -1313,6 +1476,9 @@ class Handler(BaseHTTPRequestHandler):
             auth = self.headers.get("Authorization") or ""
             token = auth[7:].strip() if auth.lower().startswith("bearer ") else None
             try:
+                if SEAL_ENABLED:
+                    status, payload = sealed_chat_response(body, token)
+                    return self._send(status, payload)
                 kind, payload = handle_chat_completions(body, token, self.headers.get("Idempotency-Key"))
             except AuthError as exc:
                 www = f'Bearer realm="acp", resource_metadata="{PUBLIC_BASE}/.well-known/oauth-protected-resource"'

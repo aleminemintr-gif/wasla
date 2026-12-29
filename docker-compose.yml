@@ -1,0 +1,16 @@
+services:
+  acp-bridge:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "4100:4100"   # OpenAI-compatible turns + MCP + page
+      - "4101:4101"   # collect/answer API
+    environment:
+      ACP_PUBLIC_BASE: "https://acp.example.com"
+      ACP_PORT: "4100"
+      ACP_BRIDGE_PORT: "4101"
+      ACP_BRIDGE_WAIT: "90"
+    volumes:
+      - acp-data:/data
+volumes:
+  acp-data:

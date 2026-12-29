@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ACP - نداء وكيل بدل مفتاح نموذج</title>
+<style>
+  :root { color-scheme: light dark; }
+  * { box-sizing: border-box; }
+  body { margin:0; padding:16px; font:16px/1.65 system-ui,-apple-system,"Segoe UI",Tahoma,sans-serif;
+         background:#0f1115; color:#e8eaf0; }
+  .wrap { max-width:720px; margin:0 auto; }
+  h1 { font-size:20px; margin:0 0 4px; }
+  .sub { color:#9aa3b2; font-size:13px; margin-bottom:16px; }
+  .card { background:#171a21; border:1px solid #262b36; border-radius:14px; padding:14px; margin-bottom:14px; }
+  textarea, input[type=text] { width:100%; background:#0f1218; color:#e8eaf0; border:1px solid #2c3340;
+        border-radius:10px; padding:12px; font:inherit; resize:vertical; }
+  textarea { min-height:92px; }
+  button { background:#3b82f6; color:#fff; border:0; border-radius:10px; padding:12px 18px; font:inherit;
+           font-weight:600; width:100%; margin-top:10px; }
+  button:disabled { background:#2b3444; color:#7b8698; }
+  .row { display:flex; gap:8px; align-items:center; font-size:13px; color:#9aa3b2; flex-wrap:wrap; }
+  .pill { background:#1d2431; border:1px solid #2c3340; border-radius:999px; padding:3px 10px; font-size:12px; }
+  .ok { color:#7ee2a8; } .warn { color:#ffb454; } .err { color:#ff7b7b; }
+  pre { white-space:pre-wrap; word-break:break-word; margin:0; font:14px/1.6 ui-monospace,Menlo,Consolas,monospace; }
+  code { font:13px ui-monospace,Menlo,Consolas,monospace; color:#c8d0dc; word-break:break-all; }
+  .out { min-height:40px; }
+  .muted { color:#8b94a5; font-size:12.5px; }
+  .steps { margin-top:10px; font-size:12.5px; color:#9aa3b2; }
+  .banner { border-radius:10px; padding:10px 12px; font-size:13px; margin-bottom:14px; }
+  .banner.stub { background:#3a2a12; border:1px solid #6b4a15; color:#ffce7a; }
+  .banner.real { background:#122a1d; border:1px solid #1f5233; color:#8fe3b0; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>ACP — نداء وكيل بدل مفتاح نموذج</h1>
+  <div class="sub">الصفحة تُرسل مهمة إلى الوكيل على هذا الجهاز. لا يوجد مفتاح نموذج في المتصفح: البوابة تصدر قدرة ضيقة لكل طلب وتُنفذها.</div>
+
+  <div id="banner" class="banner stub">جارٍ فحص الدماغ…</div>
+
+  <div class="card">
+    <div class="row" style="justify-content:space-between;margin-bottom:8px;">
+      <span class="pill">مهمة جديدة</span>
+      <span class="muted" id="turninfo">—</span>
+    </div>
+    <textarea id="task" placeholder="اكتب ما تريد أن يفعله الوكيل…"></textarea>
+    <button id="send">أرسل المهمة</button>
+  </div>
+
+  <div class="card">
+    <div class="row" style="justify-content:space-between;">
+      <span class="pill">جواب الوكيل</span>
+      <span class="muted" id="status">—</span>
+    </div>
+    <div class="out"><pre id="answer"></pre></div>
+    <div class="steps" id="steps"></div>
+  </div>
+
+  <div class="card">
+    <div class="row" style="justify-content:space-between;margin-bottom:8px;">
+      <span class="pill">الجلسة</span>
+      <span class="muted">هذا المقبض هو الذاكرة بين النداءات</span>
+    </div>
+    <div class="muted">session</div>
+    <div><code id="session">—</code></div>
+    <div class="muted" style="margin-top:8px;">context_handle</div>
+    <div><code id="handle">—</code></div>
+    <button id="clear" style="background:#2b3444;color:#c9d2e0;">ابدأ جلسة جديدة</button>
+  </div>
+
+  <div class="muted">
+    النداء الأول ينشئ جلسة ويُرجع مقبضاً. أرسل مهمة ثانية في نفس الصفحة لترى أن السياق محفوظ:
+    الوكيل يعدّ الأدوار السابقة داخل نفس الجلسة.
+  </div>
+</div>
+
+<script>
+const el = (id) => document.getElementById(id);
+let handle = null, session = null, busy = false;
+
+function setBanner(health) {
+  const b = el('banner');
+  const brain = health.default_brain || 'stub';
+  if (brain === 'stub') {
+    b.className = 'banner stub';
+    b.textContent = 'الدماغ الآن بديل حتمي (stub) لا نموذج لغوي: النقل والجلسة والقدرة حقيقية، والتفكير ليس من نموذج.';
+  } else {
+    b.className = 'banner real';
+    b.textContent = 'الدماغ الآن Hermes بنموذج حقيقي (' + brain + ').';
+  }
+}
+
+fetch('/health').then(r => r.json()).then(setBanner).catch(() => {
+  el('banner').textContent = 'تعذر قراءة حالة البوابة.';
+});
+
+async function send() {
+  if (busy) return;
+  const task = el('task').value.trim();
+  if (!task) return;
+  busy = true; el('send').disabled = true;
+  el('status').textContent = 'يعمل…';
+  el('answer').textContent = '';
+  el('steps').textContent = '';
+  try {
+    const body = { input: task };
+    if (handle) body.handle = handle;
+    const res = await fetch('/demo/ask', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      el('status').innerHTML = '<span class="err">خطأ: ' + (data.detail || data.error) + '</span>';
+    } else {
+      el('answer').textContent = data.output || '(لا نص)';
+      handle = data.handle; session = data.session_id;
+      el('handle').textContent = handle || '—';
+      el('session').textContent = session || '—';
+      const u = data.usage || {};
+      el('status').innerHTML = '<span class="ok">تم</span> · ' + (u.brain || data.brain) +
+        ' · ' + (u.seconds ?? '?') + 'ث · دور ' + (u.turns_in_session ?? '?');
+      el('turninfo').textContent = 'أدوار هذه الجلسة: ' + (u.turns_in_session ?? '?');
+      const steps = data.steps || [];
+      el('steps').textContent = steps.length ? ('خطوات: ' + steps.map(s => s.tool + (s.result && s.result.error ? ' (رُفض)' : '')).join('، ')) : '';
+      el('task').value = '';
+    }
+  } catch (e) {
+    el('status').innerHTML = '<span class="err">تعذر الاتصال</span>';
+  } finally {
+    busy = false; el('send').disabled = false;
+  }
+}
+
+el('send').onclick = send;
+el('task').addEventListener('keydown', (e) => {
+  if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') send();
+});
+el('clear').onclick = () => {
+  handle = null; session = null;
+  el('handle').textContent = '—'; el('session').textContent = '—';
+  el('answer').textContent = ''; el('steps').textContent = ''; el('status').textContent = '—';
+  el('turninfo').textContent = '—';
+  el('task').value = '';
+  el('task').focus();
+};
+</script>
+</body>
+</html>

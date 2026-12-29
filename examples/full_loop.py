@@ -270,6 +270,40 @@ def main():
           "· late =", (again.get("acp") or {}).get("late"))
     stop()
 
+    print("\n٥) النبض يطابق الطابور، ويعود إلى صفر بعد المهلة")
+    wait_s = float(after.get("wait_seconds") or 25)
+    stop()
+
+    def one_turn():
+        client_turn(token, [{"role": "user", "content": "دور بلا جامع، لفحص النبض"}])
+
+    thread = threading.Thread(target=one_turn)
+    thread.start()
+    parked = None
+    for _ in range(40):
+        time.sleep(0.2)
+        _, pulse, _ = http("GET", BASE + "/pulse")
+        if pulse.get("pending"):
+            parked = pulse.get("pending")
+            break
+    _, mid_state, _ = http("GET", BRIDGE + "/bridge/state", headers={"X-Bridge-Key": bridge_key})
+    _, mid_pending, _ = http("GET", BRIDGE + "/bridge/pending", headers={"X-Bridge-Key": bridge_key})
+    print(f"  أثناء الانتظار: /pulse={parked} · pending_now={mid_state.get('pending_now')} · count={mid_pending.get('count')}")
+    thread.join(timeout=wait_s + 20)
+    _, pulse_after, _ = http("GET", BASE + "/pulse")
+    _, state_after, _ = http("GET", BRIDGE + "/bridge/state", headers={"X-Bridge-Key": bridge_key})
+    _, pend_after, _ = http("GET", BRIDGE + "/bridge/pending", headers={"X-Bridge-Key": bridge_key})
+    agree = (parked == 1 and mid_state.get("pending_now") == 1 and mid_pending.get("count") == 1)
+    cleared = (pulse_after.get("pending") == 0 and state_after.get("pending_now") == 0
+               and pend_after.get("count") == 0)
+    print(f"  بعد المهلة: /pulse={pulse_after.get('pending')} · pending_now={state_after.get('pending_now')}"
+          f" · count={pend_after.get('count')}")
+    print("  مطابقة أثناء الانتظار: " + ("نعم" if agree else "لا")
+          + " · عاد إلى صفر بعد المهلة: " + ("نعم" if cleared else "لا"))
+    if not (agree and cleared):
+        print("  فشل فحص النبض")
+        sys.exit(1)
+
     print("\nانتهت الدورة. حالة الجمع:")
     _, state, _ = http("GET", BRIDGE + "/bridge/state", headers={"X-Bridge-Key": bridge_key})
     print(" ", json.dumps(state, ensure_ascii=False))

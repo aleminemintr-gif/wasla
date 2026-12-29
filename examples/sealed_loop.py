@@ -224,6 +224,11 @@ def main():
         status, body = holder.get("r", (0, {}))
         check("الوسيط أعاد 504", status == 504,
               f"status={status} body={json.dumps(body, ensure_ascii=False)[:220]}")
+        _, pulse = http("GET", "http://127.0.0.1:4100/pulse")
+        _, state = http("GET", "http://127.0.0.1:4101/bridge/state",
+                        headers={"X-Bridge-Key": bridge_key})
+        check("النبض يعود صفراً بعد المهلة", pulse.get("pending") == 0 and state.get("pending_now") == 0,
+              f"/pulse={pulse.get('pending')} pending_now={state.get('pending_now')}")
 
         print("\nالنتيجة")
         failed = [name for name, ok, _ in results if not ok]

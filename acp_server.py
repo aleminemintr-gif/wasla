@@ -39,7 +39,7 @@ from urllib.parse import urlparse
 
 PROTO = "2026-07-28"
 SERVER_NAME = "acp-gateway"
-SERVER_VERSION = "1.1.0"
+SERVER_VERSION = "1.2.0"
 
 ROOT = os.environ.get("ACP_ROOT", "/data/acp")
 CFG_DIR = os.path.join(ROOT, "config")
@@ -1040,6 +1040,27 @@ _late = {}   # (session, task digest) -> answer, kept after the client gave up
 _recent = {}  # job id -> job, kept after the client gave up so a late answer still lands
 
 
+WAIT_GRACE_SECONDS = 30  # a job cannot legitimately outlive its own wait by more
+
+
+def waiting_jobs():
+    """الوظائف المنتظرة فعلاً، وهي نفس المجموعة التي يعيدها /bridge/pending.
+
+    وظيفة أقدم من (مهلة الانتظار + سماحية) لا يمكن أن تكون منتظرة: معالجها مات
+    أو تعطّل. تُسقط هنا كي لا تبقى شبحاً يوقظ المراقب إلى الأبد.
+    """
+    now = time.time()
+    wait_s = float(os.environ.get("ACP_BRIDGE_WAIT", CONFIG.get("bridge_wait_seconds", 25)))
+    limit = wait_s + WAIT_GRACE_SECONDS
+    with _jobs_lock:
+        stale = [jid for jid, job in _jobs.items() if now - job["created"] > limit]
+        for jid in stale:
+            job = _jobs.pop(jid, None)
+            if job is not None:
+                _recent[jid] = job
+        return [job for job in _jobs.values()]
+
+
 def _bridge_key_ok(headers, query):
     want = str(CONFIG.get("bridge_key") or "")
     if not want:
@@ -1205,6 +1226,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", ctype + "; charset=utf-8")
         self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+        self.send_header("Pragma", "no-cache")
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Headers", "authorization, content-type, mcp-protocol-version, mcp-method, mcp-name")
         self.send_header("Access-Control-Expose-Headers", "www-authenticate")
@@ -1217,6 +1240,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(length))
+        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
         self.send_header("Access-Control-Allow-Origin", "*")
         self.end_headers()
 
@@ -1227,8 +1251,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/pulse":
             if self.server.server_address[1] != MAIN_PORT:
                 return self._send_head(404, 0)
-            with _jobs_lock:
-                waiting = len(_jobs)
+            waiting = len(waiting_jobs())
             return self._send_head(200, len(json.dumps({"pending": waiting})))
         return self._send_head(404, 0)
 
@@ -1315,9 +1338,7 @@ class Handler(BaseHTTPRequestHandler):
             # line and no database write, because it is polled every few seconds.
             if self.server.server_address[1] != MAIN_PORT:
                 return self._send(404, {"error": "not_found"})
-            with _jobs_lock:
-                waiting = len(_jobs)
-            return self._send(200, {"pending": waiting})
+            return self._send(200, {"pending": len(waiting_jobs())})
         if path in ("/health", "/healthz"):
             return self._send(200, {"status": "ok", "server": SERVER_NAME, "version": SERVER_VERSION,
                                     "protocol": PROTO,
@@ -1346,9 +1367,10 @@ class Handler(BaseHTTPRequestHandler):
             if not _bridge_key_ok(self.headers, q):
                 return self._send(403, {"error": "forbidden"})
             now = time.time()
+            snapshot = waiting_jobs()
             with _jobs_lock:
                 items = []
-                for j in sorted(_jobs.values(), key=lambda x: x["created"]):
+                for j in sorted(snapshot, key=lambda x: x["created"]):
                     if j.get("sealed"):
                         items.append({"id": j["id"], "age_s": round(now - j["created"], 1),
                                       "sealed": True, "bytes": j.get("bytes"),
@@ -1373,9 +1395,10 @@ class Handler(BaseHTTPRequestHandler):
             q = dict(pair.split("=", 1) for pair in (urlparse(self.path).query or "").split("&") if "=" in pair)
             if not _bridge_key_ok(self.headers, q):
                 return self._send(403, {"error": "forbidden"})
+            pending_now = len(waiting_jobs())
             with _jobs_lock:
                 st = dict(_bridge_stats)
-                st["pending_now"] = len(_jobs)
+                st["pending_now"] = pending_now
             st.update({"brains": list(BRAINS.keys()), "wait_seconds": CONFIG.get("bridge_wait_seconds", 90)})
             return self._send(200, st)
         if path == "/v1/models":

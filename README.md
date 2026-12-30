@@ -82,7 +82,7 @@
 ## ٤. التشغيل محلياً
 
 ```bash
-git clone https://github.com/aminunx/ACP.git wasla && cd wasla
+git clone https://github.com/aleminemintr-gif/acp.git wasla && cd wasla
 ./examples/run_local.sh
 ```
 
